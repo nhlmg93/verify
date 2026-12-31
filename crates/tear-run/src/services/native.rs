@@ -205,6 +205,15 @@ impl NativeServices {
 
     /// Answers (or ends) the open call with part. A finished call is no longer listed.
     pub fn deliver(&mut self, call: &str, part: &ReplyPart) -> io::Result<()> {
+        self.deliver_with_timeout(call, part, crate::host_link::default_call_timeout())
+    }
+
+    fn deliver_with_timeout(
+        &mut self,
+        call: &str,
+        part: &ReplyPart,
+        timeout: Duration,
+    ) -> io::Result<()> {
         accept_pending(self);
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut conn) = state.conns.remove(call) else {
@@ -216,34 +225,34 @@ impl NativeServices {
         let result = match part {
             ReplyPart::Send { bytes } => {
                 conn.framing.observe(bytes);
-                conn.stream
-                    .write_all(bytes)
-                    .and_then(|()| conn.stream.flush())
+                write_bounded(&mut conn.stream, bytes, timeout)
             }
             ReplyPart::Respond { bytes } => {
                 conn.framing.observe(bytes);
-                let written = conn
-                    .stream
-                    .write_all(bytes)
-                    .and_then(|()| conn.stream.flush());
-                finish_stream(&mut conn);
-                written
+                write_bounded(&mut conn.stream, bytes, timeout)
+                    .and_then(|()| finish_stream(&mut conn, timeout))
             }
-            ReplyPart::End => {
-                finish_stream(&mut conn);
-                Ok(())
-            }
+            ReplyPart::End => finish_stream(&mut conn, timeout),
             ReplyPart::Cut => {
                 reset_stream(conn.stream);
                 self.shared.condvar.notify_all();
                 return Ok(());
             }
         };
-        if matches!(part, ReplyPart::Send { .. }) {
-            state.conns.insert(call.to_owned(), conn);
+        match result {
+            Ok(()) => {
+                if matches!(part, ReplyPart::Send { .. }) {
+                    state.conns.insert(call.to_owned(), conn);
+                }
+                self.shared.condvar.notify_all();
+                Ok(())
+            }
+            Err(err) => {
+                reset_stream(conn.stream);
+                self.shared.condvar.notify_all();
+                Err(err)
+            }
         }
-        self.shared.condvar.notify_all();
-        result
     }
 
     /// Stops all stand-ins and closes all connections.
@@ -441,8 +450,11 @@ fn read_one_request(mut stream: TcpStream, id: String, epoch: u64, shared: Arc<S
                             400,
                             &format!("bad request: {reason}"),
                         );
-                        let _ = stream.write_all(&resp);
-                        let _ = stream.flush();
+                        let _ = write_bounded(
+                            &mut stream,
+                            &resp,
+                            crate::host_link::default_call_timeout(),
+                        );
                         let _ = stream.shutdown(Shutdown::Both);
                         remove_call(&shared, &id, epoch);
                         return;
@@ -505,12 +517,68 @@ fn peer_closed(stream: &TcpStream) -> bool {
     }
 }
 
-fn finish_stream(conn: &mut Conn) {
+fn finish_stream(conn: &mut Conn, timeout: Duration) -> io::Result<()> {
     if conn.framing.is_chunked() {
-        let _ = conn.stream.write_all(CHUNKED_TERMINATOR);
-        let _ = conn.stream.flush();
+        write_bounded(&mut conn.stream, CHUNKED_TERMINATOR, timeout)?;
     }
     let _ = conn.stream.shutdown(Shutdown::Both);
+    Ok(())
+}
+
+/// Writes bytes within one total deadline, so a client that stops reading cannot wedge the
+/// stand-in. Timeouts report the stopped reader instead of hiding the cause.
+fn write_bounded(stream: &mut TcpStream, bytes: &[u8], timeout: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    let mut remaining = bytes;
+    while !remaining.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(stopped_reader_error(timeout));
+        }
+        // A zero duration disables SO_SNDTIMEO on Unix; keep the wait at least 1 ms.
+        let wait = left.min(timeout).max(Duration::from_millis(1));
+        stream.set_write_timeout(Some(wait))?;
+        match stream.write(remaining) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "service reader stopped reading: write made no progress",
+                ));
+            }
+            Ok(n) => remaining = &remaining[n..],
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err)
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || err.kind() == io::ErrorKind::TimedOut =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(stopped_reader_error(timeout));
+                }
+            }
+            Err(err) => {
+                return Err(match err.kind() {
+                    io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted => {
+                        io::Error::new(err.kind(), format!("service reader stopped reading: {err}"))
+                    }
+                    _ => err,
+                });
+            }
+        }
+    }
+    stream.flush()
+}
+
+fn stopped_reader_error(timeout: Duration) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "service reader stopped reading: no write for {} (call timed out; set {} to raise it)",
+            crate::host_link::format_write_timeout(timeout),
+            crate::host_link::CALL_TIMEOUT_ENV
+        ),
+    )
 }
 
 /// Rewrites ephemeral stand-in host:port occurrences in val using rewrites (sorted
@@ -605,6 +673,114 @@ fn reset_stream(stream: TcpStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn connect_and_send(url: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(url.trim_start_matches("http://")).expect("connects");
+        let request = "POST /pay HTTP/1.1\r\nHost: llm.tear.test\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        stream
+    }
+
+    fn ok_response(body_len: usize) -> Vec<u8> {
+        let header =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n");
+        let mut response = header.into_bytes();
+        response.resize(response.len() + body_len, b'x');
+        response
+    }
+
+    #[test]
+    fn a_large_reply_to_a_reading_client_completes() {
+        let mut services = NativeServices::start(&["llm".to_owned()]).expect("starts");
+        let url = services.base_urls()["llm"].clone();
+        let mut client = connect_and_send(&url);
+        let call = services.calls().unwrap().remove(0);
+        let response = ok_response(12 * 1024 * 1024);
+        let expected_len = response.len();
+        let reader = thread::spawn(move || {
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).unwrap();
+            got
+        });
+        services
+            .deliver_with_timeout(
+                &call.id,
+                &ReplyPart::Respond { bytes: response },
+                Duration::from_secs(10),
+            )
+            .expect("delivers a large reply while the client reads");
+        let got = reader.join().unwrap();
+        assert_eq!(got.len(), expected_len);
+        assert!(got.ends_with(b"xxxx"));
+    }
+
+    #[test]
+    fn a_stopped_reader_write_is_bounded_and_reported() {
+        let mut services = NativeServices::start(&["llm".to_owned()]).expect("starts");
+        let url = services.base_urls()["llm"].clone();
+        let _client = connect_and_send(&url);
+        let call = services.calls().unwrap().remove(0);
+        let response = ok_response(64 * 1024 * 1024);
+        let started = Instant::now();
+        let err = services
+            .deliver_with_timeout(
+                &call.id,
+                &ReplyPart::Respond { bytes: response },
+                Duration::from_millis(150),
+            )
+            .expect_err("a reader that stopped reading must time out");
+        let waited = started.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        let message = err.to_string();
+        assert!(message.contains("stopped reading"), "{message}");
+        assert!(message.contains("timed out"), "{message}");
+        assert!(
+            waited < Duration::from_secs(2),
+            "bounded write took {waited:?}"
+        );
+        assert!(
+            services.calls().unwrap().is_empty(),
+            "a failed delivery must close and remove its call"
+        );
+    }
+
+    #[test]
+    fn stopped_reader_respects_call_timeout_env() {
+        if std::env::var_os("TEAR_NATIVE_STOPPED_READER_CHILD").is_some() {
+            let mut services = NativeServices::start(&["llm".to_owned()]).expect("starts");
+            let url = services.base_urls()["llm"].clone();
+            let _client = connect_and_send(&url);
+            let call = services.calls().unwrap().remove(0);
+            let response = ok_response(64 * 1024 * 1024);
+            let started = Instant::now();
+            let err = services
+                .deliver(&call.id, &ReplyPart::Respond { bytes: response })
+                .expect_err("a reader that stopped reading must time out");
+            let waited = started.elapsed();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+            assert!(err.to_string().contains("no write for 0.1s"), "{err}");
+            assert!(
+                waited < Duration::from_secs(3),
+                "bounded write took {waited:?}"
+            );
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .arg("--exact")
+            .arg("services::native::tests::stopped_reader_respects_call_timeout_env")
+            .arg("--nocapture")
+            .env("TEAR_CALL_TIMEOUT_MS", "100")
+            .env("TEAR_NATIVE_STOPPED_READER_CHILD", "1")
+            .output()
+            .expect("runs the child test");
+        assert!(
+            output.status.success(),
+            "child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     #[test]
     fn rewrite_host_value_respects_port_digit_boundaries_and_localhost() {

@@ -1324,10 +1324,15 @@ impl<L: HostLink> HostAdapter for LinkHost<L> {
                         .map_err(|problem| format!("service reply {service}/{call}: {problem}")),
                 )
             }
-            Need::Advance { .. } => Reply::Advanced(Ok(Idle {
-                now_ns: Some(self.now_ns),
-                ..Idle::default()
-            })),
+            Need::Advance { by_ns } => {
+                // Turn and Settle use the link's clock before Reply carries
+                // the model's new timestamp. Keep both clocks in step.
+                self.now_ns = self.now_ns.saturating_add(by_ns);
+                Reply::Advanced(Ok(Idle {
+                    now_ns: Some(self.now_ns),
+                    ..Idle::default()
+                }))
+            }
             Need::Turn { schedules } => Reply::Turned(self.turn(schedules)),
             Need::Settle => Reply::Settled(self.settle()),
             Need::Reply { now_ns, calls } => Reply::Replied(self.reply(now_ns, &calls)),
@@ -1560,6 +1565,17 @@ mod tests {
                 .pop_front()
                 .ok_or_else(|| "no reply".to_owned())
         }
+    }
+
+    #[test]
+    fn local_advance_reaches_the_timer_turn_before_settle() {
+        let mut host = LinkHost::<Quiet>::new(Quiet::new());
+        host.open("t", 1, None, &[]).expect("opens");
+        let _ = host.answer(Need::Advance { by_ns: 123 });
+        let idle = host.turn(StepSchedules::default()).expect("turn");
+        assert_eq!(idle.now_ns, Some(EPOCH_NS + 123));
+        let _ = host.answer(Need::Advance { by_ns: u64::MAX });
+        assert_eq!(host.now_ns, u64::MAX);
     }
 
     #[test]
