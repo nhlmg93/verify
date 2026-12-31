@@ -42,6 +42,21 @@ jobs:
       - run: bash pbt/go/consumer.sh
       - run: bash hosts/go/check.sh
 
+  gosim:
+    name: Gosim scheduling and replay (Linux amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: examples/go-gosim/go.sum
+      - run: go test -race -count=1 ./cmd/verify-gosim ./hosts/go/gosim
+      - run: bash hosts/go/gosim/check.sh
+
   typescript:
     name: TypeScript host checks
     runs-on: ubuntu-24.04

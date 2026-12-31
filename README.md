@@ -1,11 +1,30 @@
 # Verify — Go bindings for Tear
 
-This fork of [anomalyco/tear](https://github.com/anomalyco/tear) supports both types of Go test:
+This fork of [anomalyco/tear](https://github.com/anomalyco/tear) supports Go tests at three levels:
 
 | Question | Go package | Runner |
 |---|---|---|
 | Does this rule hold for generated inputs? | [pbt/go](web/book/src/content/docs/pbt/go.mdx) | `go test`, bundled Rust property engine via cgo |
 | Which sequence of actions or scheduling decisions breaks this app? | [hosts/go](web/book/src/content/docs/mbt/go.mdx) | Native `tear` CLI, pure Go host over protocol v4; also callable from `go test` |
+| Which actual goroutine or select order breaks a translated Go test? | [Gosim adapter](web/book/src/content/docs/mbt/gosim.mdx) | Tear schedules Gosim, which supplies virtual time, TCP, machines and disk |
+
+## Explore real goroutine schedules
+
+On Linux amd64 with Go 1.27.3–1.27.x, a C compiler and Rust, run this from the checkout:
+
+```sh
+bash hosts/go/gosim/check.sh
+```
+
+This builds both tools and a translated [example](examples/go-gosim). It verifies discovery, shrinking, replay and a passing fix. To see the two responses arrive in the wrong order, run the planted case (expected exit 1):
+
+```sh
+export PATH="$PWD/target/release:$PWD/target:$PATH"
+tear test --host 'verify-gosim serve -bin ./target/gosim-example.test' \
+  --test TestStaleUpdate --plant-bug --schedule random --seed 2 --runs 15
+```
+
+Use the printed replay command with `--twice`, then change `--plant-bug` to `--fixed`. This backend is optional: it runs translated tests in a separate process, not arbitrary native binaries. It does not change the minimum Go version or dependencies of the existing SDKs.
 
 ## Reproduce a race in Go
 

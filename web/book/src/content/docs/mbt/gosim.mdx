@@ -1,0 +1,84 @@
+---
+title: Go runtime simulation with Gosim
+description: Use Tear to explore and replay scheduling choices in translated Go tests.
+sidebar:
+  order: 7
+---
+
+Use this backend when a bug depends on **which goroutine runs next** inside the app. You don't have to insert `Scheduler.Pick` calls into application code. The [ordinary Go host](/tear-docs/mbt/go/) is still the simpler option when you already control the boundaries you need.
+
+Gosim compiles a simulated version of a Go test package. Each Tear trial runs one named test in a fresh child process. When Gosim has two or more runnable goroutines or ready select cases, the adapter asks Tear's scheduler which one to choose. Tear records those choices, tries simpler schedules and prints one replay token. Gosim owns virtual time, machines, disk and TCP inside that process.
+
+## Try it
+
+Tested on Linux amd64, Go 1.27.5. The [pinned translator](https://github.com/chucklehead-dev/gosim/blob/cc2b817ef9452a839f13cbc7ee3d10836c870b1e/FORK.md) targets **Go 1.27.x, minimum 1.27.3**. Use a C compiler for the translator and Rust/Cargo for the native Tear CLI. The first build downloads modules. From the Verify checkout:
+
+```sh
+bash hosts/go/gosim/check.sh
+export PATH="$PWD/target/release:$PWD/target:$PATH"
+verify-gosim list -bin ./target/gosim-example.test
+```
+
+[The example](https://github.com/nhlmg93/verify/blob/dev/examples/go-gosim/sim_test.go) delivers an older and a newer response to a cache. The planted bug accepts whichever arrives last. Both commands use the same seed and the same broken code:
+
+```sh
+HOST='verify-gosim serve -bin ./target/gosim-example.test'
+tear test --host "$HOST" --test TestStaleUpdate --plant-bug --seed 2 --runs 15
+tear test --host "$HOST" --test TestStaleUpdate --plant-bug --seed 2 --runs 15 --schedule random --record target/stale-update
+```
+
+The default order passes. Exploring other orders should fail with `stale update: older response overwrote newer value`. The outer action is the test itself, so look at schedule decisions inside that step, not just the step count. Add `--json` to see `failure.steps[0].schedules["runtime:app"]` and `failure.shrinkTrials`. To compare the original failure, repeat with `--no-shrink` instead of `--record`.
+
+Copy the `tpbt1_` token from the failure into `TOKEN` and run:
+
+```sh
+tear test --host "$HOST" --test TestStaleUpdate --plant-bug --replay "$TOKEN" --twice
+tear test --host "$HOST" --test TestStaleUpdate --fixed --replay "$TOKEN" --twice
+tear view target/stale-update --info
+```
+
+The first replay should reproduce the defect (exit 1); the fixed replay should pass (exit 0). `--twice` compares two current executions. It does not compare either to a historical recording. `--fixed` only changes the example's `VERIFY_PLANT_BUG` flag; it cannot automatically fix a user's test.
+
+## Build your own test
+
+Keep the translated package in a Go module using the compatible toolchain. For a project that needs to keep an older Go version, use a separate test module and import the application. The translator and its dependencies are not part of Verify's main `go.mod`.
+
+```sh
+go get github.com/chucklehead-dev/gosim@v0.0.0-20261105185245-cc2b817ef945
+verify-gosim build -o ./app.test .
+verify-gosim list -bin ./app.test
+tear test --host 'verify-gosim serve -bin ./app.test' --test TestMyApp --runs 50 --schedule random
+```
+
+Serve only trusted test binaries. `build` translates one local package and writes the compiled `.test` executable. Rebuild after changing the test or its dependencies. It runs with `GOWORK=off` and checks the selected Gosim module against the pin. Use ordinary `func TestMyApp(t *testing.T)` tests; `//go:build sim` is useful for tests that must not run on the real filesystem or network. `go mod tidy` can remove an unused Gosim requirement; keep an explicit import in a simulation-only test when appropriate. No cgo hooks or `-race` instrumentation are supported **inside** the translated program. Run the race detector separately on the native program. Translation failures are errors, not permission to silently fall back to native execution.
+
+## Generate inputs as well as schedules
+
+A native Go test in a separate package can call the adapter directly. `TEAR_BIN` must point to the CLI and the binary path must be accessible from the test package. The simulated test reads JSON from `os.Getenv("VERIFY_INPUT")`. The built-in command supplies JSON `null` by default.
+
+```go
+package integration
+
+import (
+    "testing"
+
+    "github.com/nhlmg93/verify/hosts/go"
+    "github.com/nhlmg93/verify/hosts/go/gen"
+    sim "github.com/nhlmg93/verify/hosts/go/gosim"
+)
+
+func TestRefresh(t *testing.T) {
+    config := sim.Config{Binary: "./app.test", TestName: "TestStaleUpdate"}
+    model := config.ModelWithInput(gen.Int(1, 6))
+    host.Check(t, model, "--plant-bug", "--schedule", "random", "--seed", "2", "--runs", "15")
+}
+```
+
+Use the printed `TEAR_REPLAY=... go test ...` command. Change `--plant-bug` to `--fixed` to verify the fix. `Config.Model()` runs without generated input. `Config.Run(ctx, input)` can also be called directly from an application handler; inspect both its error and `Result.Failure`. Each invocation starts over. It does **not** keep a simulated machine alive between Tear actions.
+
+## Simulation controls and replay limits
+
+- `VERIFY_SEED` is the decimal Tear trial seed. The adapter derives Gosim's entropy, map ordering and bounded random draws from it. It routes scheduling, select, and explicit `gosimruntime.Choose` decisions through the existing Tear runtime schedule. `--schedule random` explores alternatives; `--schedule pct` changes priority at selected points. The default picks the first available slot.
+- Gosim exposes option indexes, **not stable goroutine IDs**. A token addresses a choice by kind, width, occurrence and slot. Keep the same simulator version, compiled test and options for exact reproduction. Reordering or rebuilding code can change what a slot means. Stale tokens and divergent replays do not prove a fix.
+- [The virtual environment example](https://github.com/nhlmg93/verify/blob/dev/examples/go-gosim/virtual_test.go) uses `time.Sleep`, simulated TCP machines, `gosim.SetConnected`, a crashable virtual disk, `gosimruntime.Choose("fault.disconnect", 2)` and `gosimruntime.Emit`. Faults are explicit scenario choices, not injected into arbitrary sockets. Emitted messages appear in Tear recordings. Never include secrets in them.
+- A trial has a default **8-second wall-clock timeout** independent of simulated time. Raise `serve -timeout` and Tear's `TEAR_CALL_TIMEOUT_MS` together for larger tests. One execution is limited to 4,096 scheduled decisions, 65,536 scheduled options total, 1 MiB emitted data and 16 MiB per simulator response. Exceeding these limits fails the run; split the workload rather than relying on partial replay.

@@ -48,6 +48,12 @@ When a Go bug depends on earlier actions or ordering, use the [Go host SDK](http
 - For timing bugs, inject `ctx.Clock`. For overlap, use `host.Round` and `ctx.Scheduler.Pick` at explicit decision points. `host.Parallel` alone does not control goroutine order. Do not promise deterministic replay of uninstrumented work.
 - Demonstrate a failing trace, then replay its `tpbt1_` token with the same bug and concurrency options and `--twice`. Verify the fixed replay and a fresh batch. Report the shortest observed sequence and whether the two executions agreed. Use `TEAR_REPLAY` for `host.Check`, not `PBT_REPLAY`.
 
+## Go runtime simulations in the Verify fork
+
+For races in ordinary Go goroutines, select statements, virtual TCP or disk, use the [Gosim adapter](https://github.com/nhlmg93/verify/blob/dev/web/book/src/content/docs/mbt/gosim.mdx) when the package supports translation. The translated module needs the pinned Gosim fork and Go 1.27.3–1.27.x. Do not upgrade the application's toolchain or add Gosim to unrelated packages without agreement.
+
+Build the simulated test with `verify-gosim build -o ./app.test .`. Compare default order with `tear test --host 'verify-gosim serve -bin ./app.test' --test TestName --schedule random --seed 2 --runs 100`. Replay the printed token on the same build with `--twice`. Report the actual input and non-default choices, not just the one outer action. A stale or diverging replay is not confirmation. Gosim slots are not stable goroutine IDs.
+
 ## Go properties in the Verify fork
 
 For a Go rule over generated inputs, use the [Go SDK](https://github.com/nhlmg93/verify/blob/dev/web/book/src/content/docs/pbt/go.mdx), not the model runner. In a Go module, check `go env CGO_ENABLED` and use `go get github.com/nhlmg93/verify/pbt/go@dev` if the dependency is missing. No Bun, Swift or Tear CLI is needed.
