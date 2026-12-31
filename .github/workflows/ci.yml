@@ -1,4 +1,4 @@
-# Continuous integration for anomalyco/tear.
+# Verify checks and upstream Tear CI.
 name: CI
 
 on:
@@ -18,6 +18,29 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  go-bindings:
+    name: Go properties (${{ matrix.os }}, Go ${{ matrix.go }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        go: ['stable']
+        include:
+          - os: ubuntu-24.04
+            go: '1.23.12'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - run: bash pbt/go/check.sh
+      - run: bash pbt/go/consumer.sh
+
   typescript:
     name: TypeScript host checks
     runs-on: ubuntu-24.04

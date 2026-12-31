@@ -1,3 +1,37 @@
+# Verify — Go bindings for Tear
+
+[Go guide](web/book/src/content/docs/pbt/go.mdx) · [Example](examples/go-properties/reverse_test.go) · [Binding source](pbt/go)
+
+This fork of [anomalyco/tear](https://github.com/anomalyco/tear) runs native property tests in `go test` using Tear’s Rust engine through cgo. No separate runner, Rust toolchain, Bun or Swift is needed on supported platforms. This is a **property-testing** SDK, not a Go host for Tear’s system simulator.
+
+```sh
+go get github.com/nhlmg93/verify/pbt/go@dev
+```
+
+```go
+package example
+
+import (
+    "encoding/hex"
+    "testing"
+
+    pbt "github.com/nhlmg93/verify/pbt/go"
+)
+
+func TestHexRoundTrip(t *testing.T) {
+    pbt.Check(t, pbt.String(0, 64), func(c *pbt.T, input string) {
+        decoded, err := hex.DecodeString(hex.EncodeToString([]byte(input)))
+        c.Assert(err == nil && string(decoded) == input, "hex round trip")
+    })
+}
+```
+
+Run `go test -count=1` in your package. For this checkout, run `go test ./...` or `bash pbt/go/check.sh` (also builds from Rust source and verifies a planted failure).
+
+## Upstream Tear documentation
+
+The rest of this README describes the upstream distribution. Its npm packages and installer do not install the Go SDK.
+
 <p align="center">
   <img src="brand/tear/sixy.png" width="256" alt="tear">
 </p>

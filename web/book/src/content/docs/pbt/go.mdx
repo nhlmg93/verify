@@ -1,0 +1,102 @@
+---
+title: Go
+description: Test Go properties with Verify, the cgo binding for Tear's Rust engine.
+sidebar:
+  order: 5
+---
+
+[Verify](https://github.com/nhlmg93/verify) is a fork of Tear. It adds `github.com/nhlmg93/verify/pbt/go` (package `pbt`) for properties in ordinary Go tests. The binding targets [Tear 0ccc1dc](https://github.com/anomalyco/tear/tree/0ccc1dc70dc295e51ed476d88084039a2ada3ce7) and uses the Rust property engine, not the model host protocol. It does not simulate goroutine scheduling.
+
+## Install
+
+Use Go 1.23 or newer with cgo enabled and a C compiler. Bundled static libraries target glibc Linux (amd64 and arm64) and macOS (Apple silicon). They come from the same checkout as the Swift binding. You do not need Swift, a Rust installation, a JavaScript runtime or a separate test runner.
+
+In a Go module:
+
+```sh
+go env CGO_ENABLED
+go get github.com/nhlmg93/verify/pbt/go@dev
+```
+
+`@dev` selects the fork's branch rather than an inherited release tag. Commit the resolved module version in `go.mod` and `go.sum`. Use module mode, not `go mod vendor`: Go's vendor command omits the sibling native archives and header.
+
+## Write a property
+
+Save this as `roundtrip_test.go`, using your package's name:
+
+```go
+package example
+
+import (
+    "encoding/hex"
+    "testing"
+
+    pbt "github.com/nhlmg93/verify/pbt/go"
+)
+
+func TestHexRoundTrip(t *testing.T) {
+    pbt.Check(t, pbt.String(0, 64), func(c *pbt.T, input string) {
+        decoded, err := hex.DecodeString(hex.EncodeToString([]byte(input)))
+        c.Assert(err == nil && string(decoded) == input, "hex round trip")
+    })
+}
+```
+
+Run `go test -count=1` to bypass Go's cache. Use one property per test or named subtest: The Go test package and `t.Name()` identify saved cases and tokens. Inside the property, use the trial's `c.Assert`, `c.Fatalf` or `c.FailAs("stable-name", message)` instead of the outer `testing.T`. The latter would fail the entire test before the engine can shrink it. `FailAs` distinguishes invariants even when their messages change.
+
+Trials are synchronous. A panic in the property becomes a defect; a generator panic is a draw error. Do not recover trial failures, call `runtime.Goexit`, use the trial from another goroutine or mutate the input. Clone mutable inputs before exercising destructive operations. Avoid nondeterministic sources such as map iteration order and wall time.
+
+## Generate structured inputs
+
+`IntRange` and collection bounds are inclusive. `String` counts Unicode scalar values. Compose `Bool`, `IntegerRange`, `Float64`, `Bytes`, `Slice`, `Dictionary`, `Option`, `OneOf`, `Frequency` and `Recursive`. Use `Map` for transformations, `FlatMap` for dependent bounds and `Record` for related fields:
+
+```go
+type Interval struct{ Start, End int }
+intervals := pbt.Record(func(s *pbt.Source) Interval {
+    start := pbt.IntRange(0, 100).Draw(s)
+    return Interval{start, pbt.IntRange(start, 100).Draw(s)}
+})
+```
+
+`g.Sample(seed, count)` returns values with their replay tokens and labels. `g.Regenerate(token)` re-draws a value and checks the choices, not the property. `pbt.Run(name, generator, property, options...)` returns `(Report[V], error)` for tools. Check both the error (the run could not complete) and `report.Failure` (an assertion, health check or usage failure). The latter has the counterexample, shrink counts, secondary failures, token and `ReplayCommand()`. Failing inputs remain in memory until shrinking finishes. Set `WithShrinkLimits(trials, stalls)` for large inputs.
+
+## Configure a run
+
+Pass options after the callback. Environment overrides apply to the whole process.
+
+| Option | Environment | Behavior |
+|---|---|---|
+| `WithSeed(42)` | `PBT_SEED` | Supply a decimal or hexadecimal seed instead of fresh entropy. |
+| `WithProfile("nightly")` | `PBT_PROFILE` | `pr` defaults to 100 random runs, `nightly` to 1,000. An environment profile replaces local budgets. |
+| `WithRuns(500)` | `PBT_MAX_RUNS` | Override the random run count. Coverage requirements may extend it. |
+| `WithReplay(token)` | `PBT_REPLAY` | Rerun one case without searching. Filter to one test. |
+| `WithFailureDir("none")` | `PBT_FAILURE_DIR` | Disable or relocate the per-package `.tear-failures` store. |
+| `WithStats(true)` | `PBT_STATS=1` | Print statistics with `go test -v`. |
+| `WithMaxValueChars(500)` | `PBT_MAX_VALUE_CHARS` | Limit value text in reports; zero is unlimited. |
+
+Use `c.Assume` to reject an input, `c.Collect` for statistics, `c.Target` to maximize a score and `c.Cover` with `WithCoverage` to check the distribution. Excessive rejection can fail a health check. `WithExample(value)` runs a pinned input before stored failures. `WithExpectedFailure(value)` requires an ordinary failure; an unexpected pass or rejected example fails the run.
+
+## Reproduce a bug
+
+Try the [reverse example](https://github.com/nhlmg93/verify/blob/dev/examples/go-properties/reverse_test.go) from this checkout:
+
+```sh
+cd examples/go-properties
+go test -count=1
+VERIFY_PLANT_BUG=1 go test -count=1
+```
+
+The second run should fail with `[]int{0, 1}`. Keep `VERIFY_PLANT_BUG=1` set while running the printed `PBT_REPLAY=... go test ...` command. Remove the bug flag and rerun the same command, then run `go test -count=1` normally. A successful ordinary run prunes resolved failures. Promote important cases to `WithExample` before sharing them. Keep tokens private if inputs may be sensitive. When you share a custom failure directory across packages, `Check` adds a package namespace. If you use `Run` directly, supply unique IDs yourself.
+
+For tokens larger than 32 KiB, the command uses `PBT_REPLAY_FILE` instead of putting the token in the environment. It reads a standalone token file, not the JSONL database. These files stay in the failure directory until removed. If saving is disabled, copy the printed token to a file or pass `Failure.Token` directly to `WithReplay`. Do not set both replay variables.
+
+## Build and maintain the binding
+
+From the fork root, `bash pbt/go/consumer.sh` verifies installation from a clean archive of the current commit in a separate Go module. `bash pbt/go/check.sh` runs vet, race checks, conformance fixtures, the source-linked suite and a planted-defect round trip. To link your own engine build:
+
+```sh
+cargo build --release --locked -p tear-pbt-ffi --target-dir target
+go test -tags tear_source -count=1 ./...
+```
+
+The binding checks ABI version 2 at startup. Keep the C header, static libraries, Rust sources and Go codec in sync. When changing native archives, force a fresh link (`go test -a`); Go's build cache does not track every external linker input.

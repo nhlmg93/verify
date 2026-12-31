@@ -1,6 +1,6 @@
 ---
 name: tear
-description: Add tear tests to a project and read their failures. Property-based tests (@anomaly/tear/pbt in bun test/Vitest/Jest/node:test, tear-pbt in Rust, TearPBT in Swift) check a rule for every generated input. Model tests (tear test) drive a real app, a system of processes or a browser component through seeded sequences of actions, including concurrent rounds, to find state, concurrency and protocol bugs. Failures shrink to a minimal case and replay exactly from a tpbt1_ token. Use when asked to write a property or model test, when testing parsers, data structures or stateful/concurrent code, hunting races or flaky failures, or reproducing a tear replay token.
+description: Add tear tests to a project and read their failures. Property-based tests (@anomaly/tear/pbt in bun test/Vitest/Jest/node:test, tear-pbt in Rust, TearPBT in Swift, github.com/nhlmg93/verify/pbt/go in go test) check a rule for every generated input. Model tests (tear test) drive a real app, a system of processes or a browser component through seeded sequences of actions, including concurrent rounds, to find state, concurrency and protocol bugs. Replay a shrunk property with tpbt2_ or a model with tpbt1_. Use when asked to write a property or model test, when testing parsers, data structures or stateful/concurrent code, hunting races or flaky failures, or reproducing a tear replay token.
 ---
 
 # tear
@@ -39,6 +39,14 @@ Don't write an exhaustive test first. Start small, see it work, and go deeper on
 | Several processes talking (client and server, a UI and its backend) | a **system**: `*.system.ts` over process hosts | `tear test` |
 
 If you can say what's right **for one input without knowing any history**, write a property. If the right answer depends on what happened before, write a model test. Never re-implement the logic under test as a "shadow model": assert facts the real code shows (round-trips, invariants, what a reply must be given what the test already saw).
+
+## Go properties in the Verify fork
+
+For Go, use the [Go SDK](https://github.com/nhlmg93/verify/blob/dev/web/book/src/content/docs/pbt/go.mdx), not the model runner. In a Go module, check `go env CGO_ENABLED` and use `go get github.com/nhlmg93/verify/pbt/go@dev` if the dependency is missing. No Bun, Swift or Tear CLI is needed.
+
+- In a separate `TestXxx` or subtest per property, import `pbt "github.com/nhlmg93/verify/pbt/go"` and call `pbt.Check(t, gen, func(c *pbt.T, v T) { ... })`. Use the trial's `c.Assert`, `c.Fatalf` or `c.FailAs`, never the outer `testing.T` inside the callback. Draw all generated data from the supplied generator.
+- Run `go test -count=1` in the package. For a temporary mutation use `PBT_FAILURE_DIR=none`, confirm the counterexample with the printed replay command (`PBT_REPLAY` or `PBT_REPLAY_FILE`), undo only your mutation and rerun. Keep real failures distinct from deliberately planted ones.
+- A Go property does not control goroutine scheduling. Do not claim a race was reproduced from an input token alone.
 
 ## Install
 
