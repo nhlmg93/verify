@@ -19,6 +19,7 @@ This page is the full specification. You only need it to write a host without on
 
 | Language | Helper | Where |
 |---|---|---|
+| Go (Verify fork) | `host.Serve`, `host.ServeOn`, `host.ConnectAndServe` or `host.Check` with a local `host.Test` | `hosts/go` |
 | Rust | `tear_host::serve_tests` with a `Host` and a `Test` | `crates/tear-host` |
 | TypeScript | `serveTests` and `host()` from `@anomaly/tear/host`; `js()`, `effectHost()`, `browser()`, `cloudflare()` process hosts | `hosts/typescript`, `hosts/browser`, `hosts/cloudflare` |
 | Swift | `serveTests` from `TearHost`, with a `TearHostApp` and a `TearTest`; `connectAndServe` for a host embedded in a simulator or device app | `hosts/swift` |

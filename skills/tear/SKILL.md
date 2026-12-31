@@ -1,6 +1,6 @@
 ---
 name: tear
-description: Add tear tests to a project and read their failures. Property-based tests (@anomaly/tear/pbt in bun test/Vitest/Jest/node:test, tear-pbt in Rust, TearPBT in Swift, github.com/nhlmg93/verify/pbt/go in go test) check a rule for every generated input. Model tests (tear test) drive a real app, a system of processes or a browser component through seeded sequences of actions, including concurrent rounds, to find state, concurrency and protocol bugs. Replay a shrunk property with tpbt2_ or a model with tpbt1_. Use when asked to write a property or model test, when testing parsers, data structures or stateful/concurrent code, hunting races or flaky failures, or reproducing a tear replay token.
+description: Add tear tests to a project and read their failures. Property-based tests (@anomaly/tear/pbt in bun test/Vitest/Jest/node:test, tear-pbt in Rust, TearPBT in Swift, github.com/nhlmg93/verify/pbt/go in go test) check a rule for every generated input. Model tests (tear test, including Go via github.com/nhlmg93/verify/hosts/go) drive a real app, a system of processes or a browser component through seeded sequences of actions, including concurrent rounds, to find state, concurrency and protocol bugs. Replay a shrunk property with tpbt2_ or a model with tpbt1_. Use when asked to write a property or model test, when testing parsers, data structures or stateful/concurrent code, hunting races or flaky failures, or reproducing a tear replay token.
 ---
 
 # tear
@@ -40,9 +40,17 @@ Don't write an exhaustive test first. Start small, see it work, and go deeper on
 
 If you can say what's right **for one input without knowing any history**, write a property. If the right answer depends on what happened before, write a model test. Never re-implement the logic under test as a "shadow model": assert facts the real code shows (round-trips, invariants, what a reply must be given what the test already saw).
 
+## Go models in the Verify fork
+
+When a Go bug depends on earlier actions or ordering, use the [Go host SDK](https://github.com/nhlmg93/verify/blob/dev/web/book/src/content/docs/mbt/go.mdx), not the property package. Use the fork’s CLI (`cargo build --locked -p tear-cli` in the checkout, `TEAR_BIN` pointing to the resulting binary). `tear init my-host --kind host --lang go` scaffolds a counter. Existing modules can add `github.com/nhlmg93/verify/hosts/go@dev` with `go get`.
+
+- Create fresh app and model state in `Open`. Give `Choices` a stable order. `Act` queues calls to the real app; check promises against replies and snapshots. Use `host.Check` inside `go test -count=1` or `host.Serve` in a binary passed to `tear test --host`.
+- For timing bugs, inject `ctx.Clock`. For overlap, use `host.Round` and `ctx.Scheduler.Pick` at explicit decision points. `host.Parallel` alone does not control goroutine order. Do not promise deterministic replay of uninstrumented work.
+- Demonstrate a failing trace, then replay its `tpbt1_` token with the same bug and concurrency options and `--twice`. Verify the fixed replay and a fresh batch. Report the shortest observed sequence and whether the two executions agreed. Use `TEAR_REPLAY` for `host.Check`, not `PBT_REPLAY`.
+
 ## Go properties in the Verify fork
 
-For Go, use the [Go SDK](https://github.com/nhlmg93/verify/blob/dev/web/book/src/content/docs/pbt/go.mdx), not the model runner. In a Go module, check `go env CGO_ENABLED` and use `go get github.com/nhlmg93/verify/pbt/go@dev` if the dependency is missing. No Bun, Swift or Tear CLI is needed.
+For a Go rule over generated inputs, use the [Go SDK](https://github.com/nhlmg93/verify/blob/dev/web/book/src/content/docs/pbt/go.mdx), not the model runner. In a Go module, check `go env CGO_ENABLED` and use `go get github.com/nhlmg93/verify/pbt/go@dev` if the dependency is missing. No Bun, Swift or Tear CLI is needed.
 
 - In a separate `TestXxx` or subtest per property, import `pbt "github.com/nhlmg93/verify/pbt/go"` and call `pbt.Check(t, gen, func(c *pbt.T, v T) { ... })`. Use the trial's `c.Assert`, `c.Fatalf` or `c.FailAs`, never the outer `testing.T` inside the callback. Draw all generated data from the supplied generator.
 - Run `go test -count=1` in the package. For a temporary mutation use `PBT_FAILURE_DIR=none`, confirm the counterexample with the printed replay command (`PBT_REPLAY` or `PBT_REPLAY_FILE`), undo only your mutation and rerun. Keep real failures distinct from deliberately planted ones.

@@ -1,8 +1,30 @@
 # Verify — Go bindings for Tear
 
-[Go guide](web/book/src/content/docs/pbt/go.mdx) · [Example](examples/go-properties/reverse_test.go) · [Binding source](pbt/go)
+This fork of [anomalyco/tear](https://github.com/anomalyco/tear) supports both types of Go test:
 
-This fork of [anomalyco/tear](https://github.com/anomalyco/tear) runs native property tests in `go test` using Tear’s Rust engine through cgo. No separate runner, Rust toolchain, Bun or Swift is needed on supported platforms. This is a **property-testing** SDK, not a Go host for Tear’s system simulator.
+| Question | Go package | Runner |
+|---|---|---|
+| Does this rule hold for generated inputs? | [pbt/go](web/book/src/content/docs/pbt/go.mdx) | `go test`, bundled Rust property engine via cgo |
+| Which sequence of actions or scheduling decisions breaks this app? | [hosts/go](web/book/src/content/docs/mbt/go.mdx) | Native `tear` CLI, pure Go host over protocol v4; also callable from `go test` |
+
+## Reproduce a race in Go
+
+From the checkout, build the CLI and queue example. No Bun, Swift or cgo is needed for Go hosts.
+
+```sh
+cargo build --release --locked -p tear-cli
+export TEAR_BIN="$PWD/target/release/tear"
+CGO_ENABLED=0 go build -o target/go-queue ./examples/go-queue
+"$TEAR_BIN" test --host ./target/go-queue --concurrency 2 --schedule random --seed 1 --runs 20 --plant-bug
+```
+
+The last command **should fail**. Two workers claim the same job. Replay the printed token with `--twice`, then replace `--plant-bug` with `--fixed` to verify the fix. Try the [retry timer](examples/go-retry), [payment service](examples/go-service) or [queue](examples/go-queue). `bash hosts/go/check.sh` runs all three scenarios and the host suite.
+
+For your own project, `go get github.com/nhlmg93/verify/hosts/go@dev` or use this fork’s `tear init my-host --kind host --lang go`. Only timers and scheduling choices exposed to the host are controlled. This does not intercept arbitrary goroutines, sockets or filesystem calls.
+
+## Check a Go property
+
+The [property SDK](pbt/go) needs a C compiler, but not the CLI or Rust toolchain on supported platforms.
 
 ```sh
 go get github.com/nhlmg93/verify/pbt/go@dev

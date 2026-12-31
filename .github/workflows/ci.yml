@@ -19,7 +19,7 @@ env:
 
 jobs:
   go-bindings:
-    name: Go properties (${{ matrix.os }}, Go ${{ matrix.go }})
+    name: Go SDKs (${{ matrix.os }}, Go ${{ matrix.go }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -40,6 +40,7 @@ jobs:
           cache: false
       - run: bash pbt/go/check.sh
       - run: bash pbt/go/consumer.sh
+      - run: bash hosts/go/check.sh
 
   typescript:
     name: TypeScript host checks

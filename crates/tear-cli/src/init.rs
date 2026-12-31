@@ -5,20 +5,20 @@ use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 use templates::{
-    kotlin_has_wrapper, scaffold_host_kotlin, scaffold_host_rust, scaffold_host_swift,
-    scaffold_host_ts, scaffold_pbt_rust, scaffold_pbt_swift, scaffold_pbt_ts, scaffold_test,
-    swift_target,
+    kotlin_has_wrapper, scaffold_host_go, scaffold_host_kotlin, scaffold_host_rust,
+    scaffold_host_swift, scaffold_host_ts, scaffold_pbt_go, scaffold_pbt_rust, scaffold_pbt_swift,
+    scaffold_pbt_ts, scaffold_test, swift_target,
 };
 
 const INIT_HELP: &str = "\
 tear init — scaffold a TypeScript test, a language-native tear-pbt setup, or a host process
 
 USAGE:
-  tear init <DIR> [--kind test|pbt|host] [--lang typescript|rust|swift|kotlin] [--tear-path <DIR>]
+  tear init <DIR> [--kind test|pbt|host] [--lang typescript|rust|swift|go|kotlin] [--tear-path <DIR>]
 
 OPTIONS:
   --kind <test|pbt|host>                     Scaffold type (default: test, or pbt when --lang is given)
-  --lang <typescript|rust|swift|kotlin>      Language for pbt or host scaffolds
+  --lang <typescript|rust|swift|go|kotlin>   Language for pbt or host scaffolds
                                              (aliases: ts, rs, kt; kotlin is host-only)
   --tear-path <DIR>                          Path to the tear repository checkout (auto-detected when omitted)
   -h, --help                                 Print human-readable help
@@ -28,9 +28,11 @@ EXAMPLES:
   tear init my-ts-props --lang typescript
   tear init my-rust-props --kind pbt --lang rust
   tear init MySwiftProps --lang swift
+  tear init my-go-props --kind pbt --lang go
   tear init my-ts-host --kind host --lang typescript
   tear init my-rust-host --kind host --lang rust
   tear init my-swift-host --kind host --lang swift
+  tear init my-go-host --kind host --lang go
   tear init my-kotlin-host --kind host --lang kotlin";
 
 pub fn command(args: &[String]) -> CliResult<Outcome> {
@@ -147,6 +149,14 @@ pub fn command(args: &[String]) -> CliResult<Outcome> {
             }
             Some(p)
         }
+        // A Go replace should never point back at the CLI's build machine. Outside
+        // a checkout, let `go get ...@dev` resolve the dependency in the new module.
+        None if lang == Some("go") => {
+            let cwd = std::env::current_dir().map_err(err)?;
+            let cache = cargo_source_cache();
+            checkout_containing(&cwd, cache.as_deref())
+                .or_else(|| checkout_containing(&dest, cache.as_deref()))
+        }
         None => discover_tear_repo_root(),
     };
 
@@ -181,9 +191,10 @@ pub fn command(args: &[String]) -> CliResult<Outcome> {
                     format!("swift test --package-path {}", dest.display()),
                 )
             }
+            "go" => ("go", scaffold_pbt_go(&dest, &name, repo_root.as_deref())?),
             other => {
                 return Err(CliError::new(format!(
-                    "unknown --lang {other:?}; expected 'typescript', 'rust', or 'swift' (pbt has no kotlin scaffold)"
+                    "unknown --lang {other:?}; expected 'typescript', 'rust', 'swift', or 'go' (pbt has no kotlin scaffold)"
                 )))
             }
         },
@@ -235,6 +246,7 @@ pub fn command(args: &[String]) -> CliResult<Outcome> {
                         ),
                     )
                 }
+                "go" => ("go", scaffold_host_go(&dest, &name, repo_root.as_deref())?),
                 "kotlin" | "kt" => {
                     let root = find_repo("hosts/kotlin")?.ok_or_else(|| {
                         CliError::new(
@@ -259,7 +271,7 @@ pub fn command(args: &[String]) -> CliResult<Outcome> {
                 }
                 other => {
                     return Err(CliError::new(format!(
-                        "unknown --lang {other:?}; expected 'typescript', 'rust', 'swift', or 'kotlin' for --kind host"
+                        "unknown --lang {other:?}; expected 'typescript', 'rust', 'swift', 'go', or 'kotlin' for --kind host"
                     )))
                 }
             }
@@ -323,18 +335,20 @@ fn discover_tear_repo_root_in(
     manifest_dir: &Path,
     cargo_cache: Option<&Path>,
 ) -> Option<PathBuf> {
-    if let Some(cwd) = cwd {
-        for anc in cwd.ancestors() {
-            if is_tear_checkout(anc) && !is_cargo_source_checkout(anc, cargo_cache) {
-                return Some(anc.to_path_buf());
-            }
-        }
+    if let Some(root) = cwd.and_then(|dir| checkout_containing(dir, cargo_cache)) {
+        return Some(root);
     }
     let built = manifest_dir.parent().and_then(Path::parent)?;
     if is_tear_checkout(built) && !is_cargo_source_checkout(built, cargo_cache) {
         return Some(built.to_path_buf());
     }
     None
+}
+
+fn checkout_containing(dir: &Path, cargo_cache: Option<&Path>) -> Option<PathBuf> {
+    dir.ancestors()
+        .find(|root| is_tear_checkout(root) && !is_cargo_source_checkout(root, cargo_cache))
+        .map(Path::to_path_buf)
 }
 
 fn is_tear_checkout(dir: &Path) -> bool {

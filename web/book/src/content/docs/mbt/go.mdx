@@ -1,0 +1,123 @@
+---
+title: Go model tests
+description: Drive a Go application from Tear using the Verify fork’s protocol v4 host.
+sidebar:
+  order: 6
+---
+
+Use `github.com/nhlmg93/verify/hosts/go` when the bug depends on **what happened before**: two requests overlap, a cancelled timer fires, or a service replies late. For a rule over a single input use [Go properties](/tear-docs/pbt/go/).
+
+The host is a Go 1.23+ library with no cgo or third-party dependencies. The separate Rust CLI explores actions, shrinks failures, saves recordings and replays tokens. Build the CLI from **this fork** for the Go scaffolds and the local clock fix. No JavaScript runtime is needed.
+
+## Start a model
+
+From the Verify checkout, with Rust and Go installed:
+
+```sh
+cargo build --locked --release -p tear-cli
+export PATH="$PWD/target/release:$PATH"
+export TEAR_BIN="$PWD/target/release/tear"
+tear init my-host --kind host --lang go
+cd my-host
+go build -o counter .
+tear test --host ./counter --fixed
+tear test --host ./counter --plant-bug
+```
+
+The last command should fail. The model remembers what each addition promised, while the planted bug increments the total too much. Replay with the command Tear prints. Change `--plant-bug` to `--fixed` and replay the same token to verify the fix.
+
+Inside the checkout, the generated `go.mod` points to local sources. Outside it, follow the printed `go get` command. To use the SDK in an existing Go module:
+
+```sh
+go get github.com/nhlmg93/verify/hosts/go@dev
+```
+
+## Use ordinary Go tests
+
+For example, save this as `queue_test.go` in a Go module. It tests a real `container/list` against an independent expected count.
+
+```go
+package example
+
+import (
+    "container/list"
+    "testing"
+
+    "github.com/nhlmg93/verify/hosts/go"
+)
+
+func TestQueue(t *testing.T) {
+    model := host.Test{
+        ID: "queue", Hosts: []string{"queue"}, MaxSteps: 20,
+        Open: func(ctx *host.Context) (*host.Trial, error) {
+            var q list.List
+            want := 0
+            return &host.Trial{
+                Apps: map[string]host.App{
+                    "queue": {
+                        Handle: host.Handle(func(op string) (int, error) {
+                            if op == "push" { q.PushBack(1) } else { q.Remove(q.Front()) }
+                            return q.Len(), nil
+                        }),
+                        Observe: func() any { return q.Len() },
+                    },
+                },
+                Choices: func(w *host.World) ([]host.Choice, error) {
+                    choices := []host.Choice{host.Exact("push")}
+                    if want > 0 { choices = append(choices, host.Exact("pop")) }
+                    return choices, nil
+                },
+                Act: host.Act(func(w *host.World, op string) error {
+                    if op == "push" { want++ } else { want-- }
+                    return w.Send("queue", op)
+                }),
+                Check: func(w *host.World) error {
+                    return host.Equal("length", want, w.Snapshots["queue"])
+                },
+                State: func() any { return want },
+            }, nil
+        },
+    }
+    host.Check(t, model, "--runs", "50", "--seed", "1")
+}
+```
+
+Run `go test -count=1 -v -run '^TestQueue$'`. `host.Check` needs the native CLI on `PATH` or an absolute path in `TEAR_BIN`. It launches Tear, which re-executes the test binary to serve the selected model. Keep setup repeatable and use one model per Go test or named subtest. Call `host.Assert`, `host.Equal` or `host.KnownBug` in model hooks, not the outer `testing.T`. The printed `TEAR_REPLAY` command bypasses exploration. `PBT_REPLAY` is only for property tests.
+
+For a standalone command, call `host.Serve(model)` from `main`, handle the returned error and pass the compiled binary to `tear test --host`. Register multiple tests with distinct IDs and select one with `--test`. `host.ServeOn` borrows streams; `host.ConnectAndServe` connects to a Unix socket or loopback listener with its per-run token. See the [wire protocol](/tear-docs/reference/host-protocol/).
+
+## What happens in a trial
+
+1. `Open` creates new app instances and expected state. Inject `ctx.NewRNG()` for a deterministic random stream starting at the trial seed. Settle, observe and check the initial state. Never reuse trial state across shrink attempts.
+2. `Choices` offers legal actions in stable order. Use `host.Exact`, `.Weight(n)`, or `host.Generated` with a description from `hosts/go/gen` so Tear can shrink arguments. Don't return map iteration order.
+3. `Act` updates the expectation and queues `Send` calls. The SDK executes these locally and returns service replies and time advances to the driver. Send before those commands. Concurrent rounds cannot mix them.
+4. After the application settles, `Observe` supplies JSON snapshots and `Reply` processes responses in send order. `Check` validates the new state. Keep `Choices`, `Observe`, `Check`, `State` and `NextTimerNS` free of work. `Collect` reports coverage tags from `Check`; `Emit` records events.
+5. App `Close` hooks run in reverse order, then `Trial.Close`. Use them to join workers and release resources, including when the scenario stopped early.
+
+## Try a controlled race
+
+From the checkout:
+
+```sh
+go build -o target/go-queue ./examples/go-queue
+tear test --host ./target/go-queue --concurrency 2 --schedule random --seed 1 --runs 20 --plant-bug --record target/queue-trace
+tear view target/queue-trace --info
+tear view target/queue-trace
+```
+
+The [queue](https://github.com/nhlmg93/verify/tree/dev/examples/go-queue) gives two workers an opportunity to read the same job before either commits its claim. The default order runs one worker to completion. With `--schedule random` or `--schedule pct`, the scheduler chooses among runnable tasks. Use stable task IDs and call `ctx.Scheduler.Pick` at each point the order can change. `host.Round` returns one result per request in input order. `host.Parallel` can exercise real concurrent calls but **does not** make their execution order deterministic.
+
+Add `--twice` to the printed CLI replay command. Keep `--concurrency 2` and the same bug selection. Two matching runs establish that the observed exchanges agreed, not that every goroutine ran in the same order. A replay token records decisions, not a copy of your app: changing `Choices` can change or invalidate the scenario.
+
+### Add screenshots to a recording
+
+The viewer can show model state, replies and traffic without images. If the app already renders an `image.Image`, import `github.com/nhlmg93/verify/hosts/go/record`. In `Open`, create `rec := record.New(ctx.RecordDir, "screen")`, call `rec.Capture(ctx.Clock.NowNS(), frame, label)` for each frame, and set `Trial.Close` to `rec.Close`. Check capture errors. The recorder writes PNGs to a single series per directory and does nothing outside a recorded trial. [The integration test](https://github.com/nhlmg93/verify/blob/dev/hosts/go/record_cli_test.go) verifies the result with `tear view --info`.
+
+## Timers and service replies
+
+- [Retry cancellation](https://github.com/nhlmg93/verify/tree/dev/examples/go-retry): use `ctx.Clock.AfterFunc`, `Timer.Stop` and `w.Advance(duration)` in the model. The runner drives deadlines, including zero-delay callbacks at startup, without sleeping. Don't manually advance the clock during observation.
+- [Late payment approval](https://github.com/nhlmg93/verify/tree/dev/examples/go-service): declare a service, use its loopback address in `ctx.URLs`, inspect `w.Calls`, and answer with `w.ReplyService`. `host.Respond` takes the full HTTP response, including headers. Use `Stream`, `EndStream` or `CutStream` for partial delivery or disconnect. Drain responses concurrently with delivery so a large response cannot fill the socket before `Settle`. Apply results in `Settle` and close outstanding calls on cleanup.
+
+One host process can own multiple local apps. This is not a multi-process TypeScript system driver. The Go SDK does not intercept ordinary `time.Sleep`, OS networking, filesystem operations or the runtime scheduler. Use controlled boundaries when repeatability matters.
+
+Run `bash hosts/go/check.sh` to exercise the SDK with and without cgo, the race detector, generated projects, and planted, replayed and fixed examples.

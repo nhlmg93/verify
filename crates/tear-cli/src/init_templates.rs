@@ -1,4 +1,4 @@
-use crate::output::{err, CliResult};
+use crate::output::{err, shell_word, CliError, CliResult};
 use std::fs;
 use std::path::Path;
 
@@ -225,6 +225,162 @@ pub fn scaffold_pbt_swift(dest: &Path, name: &str, repo_root: Option<&Path>) -> 
     .map_err(err)?;
     Ok(())
 }
+
+const GO_MODULE: &str = "github.com/nhlmg93/verify";
+
+/// Both Go packages belong to the checkout's root module. Return any installation
+/// steps so the README and the CLI's next command resolve the same dependency.
+fn write_go_module(
+    dest: &Path,
+    name: &str,
+    repo_root: Option<&Path>,
+    package: &str,
+) -> CliResult<Vec<String>> {
+    let mut manifest = format!("module example.com/{name}\n\ngo 1.23.0\n");
+    let mut commands = Vec::new();
+    if let Some(root) = repo_root {
+        if !root.join("go.mod").is_file() || !root.join(package).is_dir() {
+            return Err(CliError::new(format!(
+                "tear checkout at {} must contain go.mod and {package}; pass --tear-path <DIR>",
+                root.display()
+            )));
+        }
+        // Go needs a requirement even with a local replace. v0.0.0 is never fetched.
+        let path = serde_json::to_string(&root.to_string_lossy()).map_err(err)?;
+        manifest.push_str(&format!(
+            "\nrequire {GO_MODULE} v0.0.0\n\nreplace {GO_MODULE} => {path}\n"
+        ));
+    } else {
+        commands.push(format!("go get {GO_MODULE}/{package}@dev"));
+    }
+    fs::create_dir_all(dest).map_err(err)?;
+    fs::write(dest.join("go.mod"), manifest).map_err(err)?;
+    Ok(commands)
+}
+
+fn write_go_readme(
+    dest: &Path,
+    name: &str,
+    description: &str,
+    commands: &[String],
+    note: &str,
+) -> CliResult<String> {
+    let run = commands.join("\n");
+    let readme = format!("# {name}\n\n{description}\n\n```sh\n{run}\n```\n\n{note}\n");
+    fs::write(dest.join("README.md"), readme).map_err(err)?;
+    let dir = shell_word(&dest.to_string_lossy());
+    Ok(format!("cd {dir} && {}", commands.join(" && ")))
+}
+
+/// A Go property test in the standard testing runner, using the cgo binding.
+pub fn scaffold_pbt_go(dest: &Path, name: &str, repo_root: Option<&Path>) -> CliResult<String> {
+    let mut commands = write_go_module(dest, name, repo_root, "pbt/go")?;
+    let test = r#"package reverse_test
+
+import (
+	"slices"
+	"testing"
+
+	pbt "github.com/nhlmg93/verify/pbt/go"
+)
+
+func TestReverseTwice(t *testing.T) {
+	pbt.Check(t, pbt.Slice(pbt.IntRange(-100, 100), 0, 16), func(trial *pbt.T, input []int) {
+		got := slices.Clone(input)
+		slices.Reverse(got)
+		slices.Reverse(got)
+		trial.Assert(slices.Equal(got, input), "reversing twice should restore the input")
+	})
+}
+"#;
+    fs::write(dest.join("reverse_test.go"), test).map_err(err)?;
+    commands.push("go test -count=1".to_owned());
+    write_go_readme(
+        dest,
+        name,
+        "Use Go 1.23 or newer with cgo enabled and a C compiler. The bundled libraries support\nglibc Linux (amd64 or arm64) and macOS (Apple silicon).",
+        &commands,
+        "Remove one `slices.Reverse` call in `reverse_test.go` and rerun the test to see a shrunk counterexample and replay command.",
+    )
+}
+
+/// A Go host executable serving the counter test over tear's host protocol.
+pub fn scaffold_host_go(dest: &Path, name: &str, repo_root: Option<&Path>) -> CliResult<String> {
+    let mut commands = write_go_module(dest, name, repo_root, "hosts/go")?;
+    let main = r#"package main
+
+import (
+	"log"
+
+	host "github.com/nhlmg93/verify/hosts/go"
+)
+
+type action struct{ Add int }
+
+func openCounter(ctx *host.Context) (*host.Trial, error) {
+	var total int
+	counter := host.App{
+		Handle: host.Handle(func(a action) (int, error) {
+			total += a.Add
+			if ctx.Bug == "skip" && total >= 3 {
+				total++
+			}
+			return total, nil
+		}),
+		Observe: func() any { return total },
+	}
+
+	// Track what the actions promised, independently of the app's total.
+	var promised int
+	return &host.Trial{
+		Apps:  map[string]host.App{"counter": counter},
+		State: func() any { return promised },
+		Choices: func(*host.World) ([]host.Choice, error) {
+			return []host.Choice{host.Exact(action{Add: 1}).Weight(3), host.Exact(action{Add: 2})}, nil
+		},
+		Act: host.Act(func(w *host.World, a action) error {
+			promised += a.Add
+			return w.Send("counter", a)
+		}),
+		Check: func(w *host.World) error {
+			seen, err := host.Decode[int](w.Snapshots["counter"])
+			if err != nil {
+				return err
+			}
+			return host.Equal("total", promised, seen)
+		},
+	}, nil
+}
+
+func main() {
+	test := host.Test{
+		ID:       "counter",
+		Hosts:    []string{"counter"},
+		MaxSteps: 12,
+		Bug:      "skip",
+		Open:     openCounter,
+	}
+	if err := host.Serve(test); err != nil {
+		log.Fatal(err)
+	}
+}
+"#;
+    let binary = format!("counter{}", std::env::consts::EXE_SUFFIX);
+    fs::write(dest.join("main.go"), main).map_err(err)?;
+    fs::write(dest.join(".gitignore"), format!("/{binary}\n")).map_err(err)?;
+    commands.push(format!("go build -o {binary} ."));
+    commands.push(format!("tear test --host ./{binary} --fixed"));
+    write_go_readme(
+        dest,
+        name,
+        "Build the counter host with Go 1.23 or newer and run it with `tear`:",
+        &commands,
+        &format!(
+            "The planted bug skips a count when the total reaches three. This command should fail with `assert:total` and print a replay token:\n\n```sh\ntear test --host ./{binary} --plant-bug\n```"
+        ),
+    )
+}
+
 pub fn scaffold_host_ts(dest: &Path, name: &str, repo_root: Option<&Path>) -> CliResult<()> {
     let local = repo_root
         .map(|r| (r.join("mbt/typescript"), r.join("hosts/typescript")))
